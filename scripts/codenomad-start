@@ -1,0 +1,197 @@
+#!/usr/bin/env bash
+# codenomad-start: 在无 systemd 的容器里启动 CodeNomad（OpenCode 的 Web 管理工作台）
+#
+# 组成：
+#   - opencode（后台服务）：CodeNomad 通过 `opencode service` 注册发现它
+#   - codenomad-rs（本脚本启动）：Web UI，默认 HTTPS 9898 / 回环 HTTP 9910
+#
+# 用法: codenomad-start [start|stop|restart|status]
+set -uo pipefail
+
+CN_BIN="${CODENOMAD_BIN:-/opt/codenomad/codenomad-rs}"
+CN_CONFIG="${CODENOMAD_CONFIG_DIR:-/root/.config/codenomad}"
+CN_HOST="${CODENOMAD_HOST:-0.0.0.0}"
+CN_HTTPS_PORT="${CODENOMAD_HTTPS_PORT:-9898}"
+CN_HTTP_PORT="${CODENOMAD_HTTP_PORT:-9910}"
+CN_USER="${CODENOMAD_SERVER_USERNAME:-codenomad}"
+CN_PASS="${CODENOMAD_SERVER_PASSWORD:-codenomad2026}"
+CN_WORKSPACE_ROOT="${CODENOMAD_WORKSPACE_ROOT:-/home/jcleng/work/mywork}"
+CN_LOG="$CN_CONFIG/server.log"
+CN_PIDFILE="$CN_CONFIG/server.pid"
+
+log() { echo "[codenomad-start] $*"; }
+
+# 端口是否已被监听。容器镜像不一定带 ss/netstat，用 bash 的 /dev/tcp 探测。
+port_busy() {
+  local p="$1"
+  (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null && { exec 3<&- 2>/dev/null; exec 3>&- 2>/dev/null; return 0; }
+  return 1
+}
+
+# 生成 TLS SAN：本机所有 IPv4 + localhost（容器 host 网络下即宿主机地址）
+detect_sans() {
+  local ips
+  ips=$(hostname -I 2>/dev/null | tr ' ' '\n' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | paste -sd, -)
+  if [ -n "$ips" ]; then
+    echo "localhost,127.0.0.1,$ips"
+  else
+    echo "localhost,127.0.0.1"
+  fi
+}
+
+ensure_opencode() {
+  local oc
+  oc="$(command -v opencode || true)"
+  if [ -z "$oc" ]; then
+    log "ERROR: 未找到 opencode 命令"
+    return 1
+  fi
+  local status
+  status="$("$oc" service status 2>/dev/null | head -1)"
+  if [ -n "$status" ] && echo "$status" | grep -qE '^https?://'; then
+    log "opencode 服务已运行: $status"
+    return 0
+  fi
+
+  # 默认端口可能被其他实例占用（例如宿主机上的另一个 opencode），
+  # 自动挑选一个可用端口，避免与已有服务冲突。
+  local port="${OPENCODE_SERVE_PORT:-}"
+  if [ -z "$port" ]; then
+    port=49374
+    if port_busy "$port"; then
+      port=""
+      for p in $(seq 49375 49420); do
+        if ! port_busy "$p"; then port="$p"; break; fi
+      done
+    fi
+  fi
+  if [ -z "$port" ]; then
+    log "ERROR: 找不到可用的 opencode 服务端口"
+    return 1
+  fi
+
+  log "启动 opencode 后台服务（端口 $port）..."
+  "$oc" service set port "$port" >/dev/null 2>&1 || true
+  "$oc" service set hostname 127.0.0.1 >/dev/null 2>&1 || true
+  "$oc" service start 2>&1 | sed 's/^/    /' || true
+  for _ in $(seq 1 30); do
+    status="$("$oc" service status 2>/dev/null | head -1)"
+    if [ -n "$status" ] && echo "$status" | grep -qE '^https?://'; then
+      log "opencode 就绪: $status"
+      return 0
+    fi
+    sleep 1
+  done
+  log "WARN: opencode 服务未在 30s 内就绪，CodeNomad 会尝试自行拉起"
+  return 0
+}
+
+stop_codenomad() {
+  if [ -f "$CN_PIDFILE" ]; then
+    local pid
+    pid="$(cat "$CN_PIDFILE" 2>/dev/null || true)"
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+      log "停止 CodeNomad (pid $pid) ..."
+      kill "$pid" 2>/dev/null || true
+      for _ in $(seq 1 20); do
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.5
+      done
+    fi
+    rm -f "$CN_PIDFILE"
+  fi
+}
+
+start_codenomad() {
+  if [ -f "$CN_PIDFILE" ] && kill -0 "$(cat "$CN_PIDFILE" 2>/dev/null)" 2>/dev/null; then
+    log "CodeNomad 已在运行 (pid $(cat "$CN_PIDFILE"))"
+    return 0
+  fi
+  [ -x "$CN_BIN" ] || { log "ERROR: 未找到 $CN_BIN"; return 1; }
+  mkdir -p "$CN_CONFIG"
+
+  # 端口被占用时自动避让，避免与已有服务冲突
+  pick_port() {
+    local want="$1" fallback="$2" p
+    if ! port_busy "$want"; then
+      echo "$want"; return
+    fi
+    for p in $(seq "$fallback" $((fallback + 40))); do
+      if ! port_busy "$p"; then echo "$p"; return; fi
+    done
+    echo "$want"
+  }
+  local https_port http_port
+  https_port="$(pick_port "$CN_HTTPS_PORT" 9898)"
+  http_port="$(pick_port "$CN_HTTP_PORT" 9910)"
+  [ "$https_port" != "$CN_HTTPS_PORT" ] && log "HTTPS 端口 $CN_HTTPS_PORT 被占用，改用 $https_port"
+  [ "$http_port" != "$CN_HTTP_PORT" ] && log "HTTP 端口 $CN_HTTP_PORT 被占用，改用 $http_port"
+
+  local sans
+  sans="$(detect_sans)"
+  log "启动 CodeNomad: host=$CN_HOST https=$https_port http=$http_port"
+  log "TLS SANs: $sans"
+
+  setsid nohup "$CN_BIN" serve \
+    --host "$CN_HOST" \
+    --https=true --https-port "$https_port" \
+    --http=true  --http-port  "$http_port" \
+    --tlsSANs "$sans" \
+    --workspace-root "$CN_WORKSPACE_ROOT" \
+    --config "$CN_CONFIG" \
+    --username "$CN_USER" \
+    --password "$CN_PASS" \
+    --log-level info \
+    >> "$CN_LOG" 2>&1 &
+  echo $! > "$CN_PIDFILE"
+  CN_HTTPS_PORT="$https_port"
+  CN_HTTP_PORT="$http_port"
+  sleep 2
+  log "已启动 (pid $(cat "$CN_PIDFILE"))，日志: $CN_LOG"
+}
+
+status() {
+  log "--- opencode ---"
+  if command -v opencode >/dev/null 2>&1; then
+    opencode service status 2>/dev/null | head -1
+  else
+    echo "未安装"
+  fi
+  log "--- codenomad ---"
+  if [ -f "$CN_PIDFILE" ] && kill -0 "$(cat "$CN_PIDFILE" 2>/dev/null)" 2>/dev/null; then
+    echo "运行中 (pid $(cat "$CN_PIDFILE"))"
+  else
+    echo "未运行"
+  fi
+  log "--- 监听端口 ---"
+  echo "  HTTPS: $CN_HTTPS_PORT  HTTP: $CN_HTTP_PORT（以启动日志实际值为准）"
+  log "--- 访问地址 ---"
+  echo "  本机:     http://127.0.0.1:$CN_HTTP_PORT"
+  echo "  局域网:   https://<本机IP>:$CN_HTTPS_PORT  (自签证书，需先配对)"
+  echo "  用户名:   $CN_USER"
+}
+
+case "${1:-start}" in
+  start)
+    ensure_opencode
+    start_codenomad
+    sleep 2
+    status
+    ;;
+  stop)
+    stop_codenomad
+    log "已停止 CodeNomad（opencode 服务保持运行，可用 opencode service stop 关闭）"
+    ;;
+  restart)
+    stop_codenomad
+    sleep 1
+    "$0" start
+    ;;
+  status)
+    status
+    ;;
+  *)
+    echo "用法: codenomad-start [start|stop|restart|status]"
+    exit 1
+    ;;
+esac

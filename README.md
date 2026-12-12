@@ -9,7 +9,8 @@ docker-opencode/
 ├── Dockerfile          # 镜像构建文件
 ├── docker-compose.yml  # 容器编排（host 网络，挂载工作目录）
 ├── scripts/
-│   └── pi-web-start    # 镜像内嵌的 pi-web 启动脚本（无 systemd 环境用）
+│   ├── pi-web-start    # 镜像内嵌的 pi-web 启动脚本（无 systemd 环境用）
+│   └── codenomad-start # 镜像内嵌的 CodeNomad 启动脚本（自动起 opencode 服务）
 └── README.md
 ```
 
@@ -21,9 +22,10 @@ docker-opencode/
   - `skills`（open agent skills 生态 CLI，安装后 `npx skills` / `skills` 均可用）
   - `docker` / `docker-compose`（CLI，从 `library-docker:24.0.9-cli` 复制）
   - `gh` v2.101.0（GitHub CLI）
-- opencode：通过npm `@opencode/cli` 安装到 `~/.local/bin`
+- opencode：通过 npm `@opencode/cli` 安装到 `~/.local/bin`（当前固定 **2.5.1**，CodeNomad 要求 OpenCode V2 ≥ 2.4.2）
 - pi agent：通过 npm `@earendil-works/pi-coding-agent`（pi.dev 官方包，`--ignore-scripts` 安装）提供 `pi` 命令，容器内直接 `pi` 即可启动
 - **pi-web**：通过 npm `@agegr/pi-web@latest`（[GitHub](https://github.com/agegr/pi-web)）安装，提供 Pi Coding Agent 的 Web UI。该版本为**单进程架构**（`pi-web` 命令直接拉起 Next.js 服务器），无需 `pi-web install` / systemd。默认 **host `127.0.0.1`、端口 `8504`**；同时内置启动脚本 `/usr/local/bin/pi-web-start`。通过 `PI_WEB_HOSTNAME` / `PI_WEB_PORT` 环境变量可调整监听地址与端口。
+- **CodeNomad**：OpenCode 的 Web 管理工作台（[GitHub](https://github.com/NeuralNomadsAI/CodeNomad)），以独立发行包装入 `/opt/codenomad`（`codenomad-rs` + `public/` + `plugins/`），支持项目多开、Git worktree、历史会话导航、MCP 管理、手机/桌面远程访问。默认 **HTTPS `9898` + 回环 HTTP `9910`**，内置启动脚本 `/usr/local/bin/codenomad-start`。
 - 运行用户：`root`
 - 工作目录：`/home/jcleng/work/mywork/`
 
@@ -97,6 +99,7 @@ pi                                # 启动 pi agent（pi.dev）
 skills --help                     # 查看 skills CLI 用法
 npx skills add <repo> -a opencode # 把技能安装到 opencode
 pi-web-start start               # 启动 pi-web Web UI（单进程，直接拉起 pi-web 服务）
+codenomad-start start             # 启动 CodeNomad（先 opencode 服务，再 Web 工作台）
 ```
 
 ### pi-web（Web UI）说明
@@ -120,6 +123,55 @@ pi-web-start stop       # 停止
 - 更多配置见 https://github.com/agegr/pi-web
 
 > 安全提示：pi-web 假设可信用户 / 可信仓库，请勿在没有 VPN / 防火墙 / 反向代理鉴权的情况下直接暴露到公网。
+
+### CodeNomad（OpenCode Web 工作台）说明
+
+CodeNomad 是 OpenCode V2 的 Web 管理工作台，支持项目多开、Git worktree、完整历史会话导航、MCP 管理、手机/桌面远程访问。镜像内以独立发行包方式安装在 `/opt/codenomad`，不依赖 systemd 和 Node.js 运行时。
+
+> 重要：容器 `command` 为 `bash`，**不会自动拉起 CodeNomad**。每次（重新）启动容器后需进容器手动执行 `codenomad-start start`。
+
+```bash
+codenomad-start start      # 启动：先拉起 opencode 服务，再启动 CodeNomad
+codenomad-start status     # 查看状态
+codenomad-start restart    # 重启
+codenomad-start stop       # 停止 CodeNomad（opencode 服务保留）
+```
+
+启动逻辑与端口避让：
+
+- 先执行 `opencode service status`；若未运行，则 `opencode service set port` + `service start`。
+  默认端口 49374，**若被占用会自动顺延**（49375…），避免与其他 opencode 实例冲突。
+- CodeNomad 的 HTTPS `9898` / HTTP `9910` 若被占用也会自动顺延，并在日志中提示实际端口。
+- 容器不带 `ss`/`netstat`，端口探测使用 bash 内置的 `/dev/tcp`，无需额外依赖。
+- TLS SAN 自动收集容器所有 IPv4（host 网络下即宿主机地址），局域网 / Tailscale IP 可直接访问。
+
+访问方式：
+
+- 本机（宿主机）：`http://127.0.0.1:9910`
+- 局域网 / 移动端：`https://<本机IP>:9898`（自签证书，首次需配对）
+- 默认账号：`codenomad` / `codenomad2026`
+
+可用环境变量覆盖（`docker-compose.yml` 的 `environment` 或 `docker exec -e`）：
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `CODENOMAD_HOST` | `0.0.0.0` | HTTPS 监听地址 |
+| `CODENOMAD_HTTPS_PORT` | `9898` | HTTPS 端口（被占用自动顺延） |
+| `CODENOMAD_HTTP_PORT` | `9910` | 回环 HTTP 端口（被占用自动顺延） |
+| `CODENOMAD_SERVER_USERNAME` | `codenomad` | 登录用户名 |
+| `CODENOMAD_SERVER_PASSWORD` | `codenomad2026` | 登录密码（**部署后请修改**） |
+| `CODENOMAD_WORKSPACE_ROOT` | `/home/jcleng/work/mywork` | 允许打开的项目根目录 |
+| `OPENCODE_SERVE_PORT` | 自动 | 强制指定 opencode 服务端口 |
+
+远程配对（非回环地址首次访问需要）：
+
+```bash
+docker exec -it docker-opencode codenomad-rs pair --config /root/.config/codenomad
+```
+
+前提条件：CodeNomad 2.x 要求 **OpenCode ≥ 2.4.2**。镜像已固定 `2.5.1`，可用 `--build-arg OPENCODE_VERSION=x.y.z` 覆盖。
+
+> 安全提示：CodeNomad 能在工作区内读写文件并执行命令。暴露到公网前请务必修改默认密码，并置于 VPN / 反向代理鉴权之后。
 
 ## 注意事项
 
